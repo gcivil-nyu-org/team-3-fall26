@@ -157,11 +157,18 @@ def panel_payload(request, subject):
             .values_list("score", flat=True)
             .first()
         )
-    comments = list(
-        subject.comments.select_related("parent", "google_review").order_by(
-            "created_at"
-        )[:COMMENT_LIMIT]
+    recent = list(
+        subject.comments.select_related("parent").order_by("-created_at", "-pk")[
+            :COMMENT_LIMIT
+        ]
     )
+    comments_by_id = {comment.pk: comment for comment in recent}
+    # A recent reply still needs its thread when the parent predates the limit.
+    for comment in recent:
+        parent = comment.parent
+        if parent is not None and parent.subject_id == subject.pk:
+            comments_by_id.setdefault(parent.pk, parent)
+    comments = sorted(comments_by_id.values(), key=lambda c: (c.created_at, c.pk))
     photos = list(subject.photos.select_related("comment").all()[:PHOTO_LIMIT])
     labels = _author_labels(
         {item.user_id for item in comments} | {item.user_id for item in photos}
