@@ -1,8 +1,15 @@
 """Tests for MenuStat matching, meal filters, and calorie helpers."""
 
+from importlib import import_module
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from django.apps import apps
+from django.db import connections
 from django.test import TestCase
 from django.urls import reverse
 
+from community.models import HealthScore, ReasonBlurb
 from search.menustat import (
     calorie_score_for_name,
     calorie_score_from_median,
@@ -100,7 +107,7 @@ class MenuStatHelperTests(TestCase):
             [m.item_name for m in top], ["Meal 1", "Meal 2", "Meal 3", "Meal 4"]
         )
 
-    def test_fuzzy_match_exact_and_prefix(self):
+    def test_full_chain_name_and_branch_suffix(self):
         _meal(restaurant="McDonald's")
         clear_menustat_cache()
         self.assertEqual(match_menustat_restaurant("McDonald's"), "McDonald's")
@@ -114,6 +121,31 @@ class MenuStatHelperTests(TestCase):
             ("McDonald's", "prefix"),
         )
         self.assertIsNone(match_menustat_restaurant("Joe's Pizza Shop"))
+
+    def test_rejects_partial_chain_names_and_unrecognized_suffixes(self):
+        for chain in (
+            "Joe's Crab Shack",
+            "Hardee's",
+            "Casey's General Store",
+            "Del Taco",
+        ):
+            _meal(restaurant=chain)
+        for name in ("Joe's", "Dee's", "Gen", "El Rey Del Taco", "Del Taco Grill"):
+            with self.subTest(name=name):
+                self.assertEqual(match_menustat_restaurant_detail(name), (None, None))
+
+    def test_accepts_punctuation_variants_and_known_branch_qualifiers(self):
+        _meal(restaurant="McDonald's")
+        _meal(restaurant="Dunkin' Donuts")
+        for name, expected in (
+            ("McDonald’s", ("McDonald's", "exact")),
+            ("McDonalds", ("McDonald's", "exact")),
+            ("McDonald's #123", ("McDonald's", "prefix")),
+            ("McDonalds - Brooklyn", ("McDonald's", "prefix")),
+            ("Dunkin’", ("Dunkin' Donuts", "exact")),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(match_menustat_restaurant_detail(name), expected)
 
     def test_calorie_score_map_endpoints(self):
         self.assertAlmostEqual(calorie_score_from_median(200), 1.0)
@@ -187,3 +219,48 @@ class RestaurantDetailMenuStatTests(TestCase):
         self.assertNotIn(
             "Lower-calorie menu items (MenuStat)", response.content.decode()
         )
+
+    def test_unrelated_chain_contributes_neither_dishes_nor_nutrition(self):
+        make_restaurant("joes", "Joe's", cuisine="Pizza")
+        for i in range(3):
+            _meal(
+                restaurant="Joe's Crab Shack",
+                menu_item_id=str(i),
+                item_name=f"Crab dish {i}",
+                calories=850,
+            )
+
+        detail = self.client.get(reverse("search:restaurant_detail", args=["joes"]))
+        with patch("search.what_to_order.photo_dishes", return_value=[]):
+            menu = self.client.get(reverse("search:what_to_order", args=["joes"]))
+
+        self.assertEqual(detail.context["menu_picks"], [])
+        self.assertNotIn(
+            "nutrition",
+            {part["key"] for part in detail.context["score_breakdown"]["parts"]},
+        )
+        self.assertNotContains(menu, "Crab dish")
+
+    def test_invalidates_scores_and_explanations_only_for_changed_matches(self):
+        _meal(restaurant="Joe's Crab Shack")
+        for place_id, name in (
+            ("mismatched", "Joe's"),
+            ("chain", "Joe's Crab Shack"),
+            ("independent", "Local Only Bistro"),
+        ):
+            make_restaurant(place_id, name)
+            HealthScore.objects.create(place_id=place_id, score=0.4)
+            ReasonBlurb.objects.create(place_id=place_id, text="Existing explanation")
+
+        migration = import_module(
+            "community.migrations.0015_invalidate_changed_menustat_scores"
+        )
+        migration.invalidate_changed_scores(
+            apps, SimpleNamespace(connection=connections["community"])
+        )
+
+        for model in (HealthScore, ReasonBlurb):
+            self.assertSetEqual(
+                set(model.objects.values_list("place_id", flat=True)),
+                {"chain", "independent"},
+            )
