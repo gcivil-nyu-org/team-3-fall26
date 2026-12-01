@@ -6,6 +6,7 @@ from django.urls import reverse
 
 from io import StringIO
 
+from django.core.cache import cache
 from django.core.management import call_command
 
 from community.keys import GOOGLE, FARMERS_MARKET, GROCERY, google_key
@@ -262,6 +263,83 @@ class EnrichRestaurantTests(TestCase):
     def test_missing_key_raises(self):
         with self.assertRaises(PlacesAPIError):
             enrich_place_id("ChIJtest")
+
+
+EIFFEL_TOWER = {
+    "id": "ChIJLU7jZClu5kcR4PcOOO6p3I0",
+    "displayName": {"text": "Eiffel Tower"},
+    "formattedAddress": "Av. Gustave Eiffel, 75007 Paris, France",
+    "addressComponents": [
+        {"longText": "Avenue Gustave Eiffel", "types": ["route"]},
+        {"longText": "Paris", "types": ["locality", "political"]},
+        {"longText": "75007", "types": ["postal_code"]},
+    ],
+    "location": {"latitude": 48.858, "longitude": 2.294},
+    "primaryType": "tourist_attraction",
+    "types": ["tourist_attraction", "point_of_interest", "establishment"],
+    "rating": 4.7,
+    "userRatingCount": 501694,
+}
+
+
+@override_settings(GOOGLE_PLACES_API_KEY="test-key")
+class NycFoodPlaceOnlyTests(TestCase):
+    """Testing Party #193: only NYC food places join the restaurant pool."""
+
+    databases = ALL_DATABASES
+
+    def assert_rejected(self, request, details):
+        request.return_value = _FakeResponse(details)
+        with self.assertRaises(PlacesAPIError):
+            enrich_place_id(details["id"])
+        self.assertFalse(Restaurant.objects.filter(place_id=details["id"]).exists())
+        self.assertFalse(PlaceEnrichment.objects.exists())
+
+    @patch("search.services.places.requests.request")
+    def test_place_outside_nyc_is_rejected(self, request):
+        self.assert_rejected(request, EIFFEL_TOWER)
+
+    @patch("search.services.places.requests.request")
+    def test_restaurant_outside_nyc_is_rejected(self, request):
+        self.assert_rejected(
+            request,
+            {
+                **EIFFEL_TOWER,
+                "primaryType": "french_restaurant",
+                "types": ["french_restaurant", "restaurant", "food"],
+            },
+        )
+
+    @patch("search.services.places.requests.request")
+    def test_nyc_place_that_is_not_food_is_rejected(self, request):
+        self.assert_rejected(
+            request,
+            {
+                **DETAILS_RESULT,
+                "primaryType": "tourist_attraction",
+                "types": ["tourist_attraction", "point_of_interest"],
+            },
+        )
+
+    @patch("search.services.places.requests.request")
+    def test_nyc_place_with_generic_food_type_is_saved(self, request):
+        request.return_value = _FakeResponse(
+            {**DETAILS_RESULT, "primaryType": "", "types": ["meal_takeaway"]}
+        )
+        enrich_place_id("ChIJtest")
+        self.assertTrue(Restaurant.objects.filter(place_id="ChIJtest").exists())
+
+    @override_settings(GOOGLE_AUTO_FETCH=True)
+    @patch("search.services.places.requests.request")
+    def test_detail_page_404s_for_place_outside_nyc(self, request):
+        cache.clear()
+        request.return_value = _FakeResponse(EIFFEL_TOWER)
+        response = self.client.get(
+            reverse("search:restaurant_detail", args=[EIFFEL_TOWER["id"]])
+        )
+        self.assertEqual(response.status_code, 404)
+        request.assert_called_once()
+        self.assertFalse(Restaurant.objects.exists())
 
 
 class SaveRestaurantTests(TestCase):

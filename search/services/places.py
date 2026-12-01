@@ -26,6 +26,20 @@ from restaurants.boroughs import address_component, borough_for_place
 from restaurants.boroughs import zip_from_address
 from restaurants.cuisines import cuisine_for_types
 
+# Google types that mark a place as somewhere to eat or drink, besides the
+# cuisine types ``cuisine_for_types`` already knows (Testing Party #193).
+FOOD_TYPES = {
+    "restaurant",
+    "food",
+    "meal_takeaway",
+    "meal_delivery",
+    "fast_food_restaurant",
+    "bar_and_grill",
+    "food_court",
+    "cafe",
+    "bar",
+}
+
 PLACES_BASE_URL = "https://places.googleapis.com/v1"
 SEARCH_FIELD_MASK = (
     "places.id,places.displayName,places.formattedAddress,places.location"
@@ -275,6 +289,20 @@ def restaurant_fields(details):
     }
 
 
+def is_nyc_food_place(details):
+    """True when a Google place is a food spot in one of the five boroughs.
+
+    Place ids reach the detail page straight from the URL, so anything on
+    Google (e.g. the Eiffel Tower) could otherwise join the pool (#193).
+    """
+    primary = details.get("primaryType") or ""
+    types = details.get("types") or ()
+    is_food = bool(cuisine_for_types(primary, types)) or bool(
+        FOOD_TYPES.intersection([primary, *types])
+    )
+    return is_food and bool(restaurant_fields(details)["boro"])
+
+
 def save_restaurant(details):
     """Create or update the Restaurant row for a Google place; returns it.
 
@@ -369,4 +397,6 @@ def enrich_place_id(place_id):
     details = get_place_details(place_id)
     if not details or not details.get("id"):
         raise PlacesAPIError(f"Google has no place {place_id!r}.")
+    if not is_nyc_food_place(details):
+        raise PlacesAPIError(f"{place_id!r} is not an NYC restaurant.")
     return _save(GOOGLE, google_key(details["id"]), details)
