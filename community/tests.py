@@ -23,7 +23,7 @@ from community.models import (
     UserPhoto,
     UserRating,
 )
-from community.views import PHOTO_MAX_BYTES
+from community.views import COMMENT_LIMIT, PHOTO_MAX_BYTES
 from nycfood.test_utils import ALL_DATABASES
 
 
@@ -157,6 +157,70 @@ class CommunityPanelTests(TestCase):
         )
         reply = self.client.get(self._detail()).json()["comments"][0]["replies"][0]
         self.assertNotIn("rating", reply)
+
+    def test_new_comment_stays_visible_after_display_limit(self):
+        subject = CommunitySubject.objects.create(kind=self.kind, key=self.key)
+        old_comments = UserComment.objects.bulk_create(
+            [
+                UserComment(subject=subject, user_id=self.user.pk, text=f"Review {i}")
+                for i in range(COMMENT_LIMIT)
+            ]
+        )
+        self.client.force_login(self.user)
+        response = self.client.post(
+            reverse("community:comment", kwargs={"kind": self.kind, "key": self.key}),
+            {"text": "New review after the display limit"},
+        )
+        self.assertEqual(response.status_code, 200)
+        posted = response.json()
+        for payload in (posted, self.client.get(self._detail()).json()):
+            with self.subTest():
+                ids = [comment["id"] for comment in payload["comments"]]
+                self.assertEqual(len(ids), COMMENT_LIMIT)
+                self.assertEqual(ids[0], posted["created_comment_id"])
+                self.assertNotIn(old_comments[0].pk, ids)
+        self.assertEqual(subject.comments.count(), COMMENT_LIMIT + 1)
+
+    def test_recent_replies_keep_older_parents_in_both_review_sources(self):
+        subject = CommunitySubject.objects.create(kind=self.kind, key=self.key)
+        google_review = PlaceReview.objects.get(author_name="Sam")
+        app_parent = UserComment.objects.create(
+            subject=subject, user_id=self.user.pk, text="Old Healthy Eats review"
+        )
+        google_parent = UserComment.objects.create(
+            subject=subject,
+            user_id=self.user.pk,
+            text="Old Google comment",
+            google_review=google_review,
+        )
+        UserComment.objects.bulk_create(
+            [
+                UserComment(subject=subject, user_id=self.user.pk, text=f"Review {i}")
+                for i in range(COMMENT_LIMIT)
+            ]
+        )
+        self.client.force_login(self.user)
+        url = reverse("community:comment", kwargs={"kind": self.kind, "key": self.key})
+        for parent in (app_parent, google_parent):
+            with self.subTest(parent=parent.text):
+                reply = self.client.post(
+                    url, {"text": "New reply", "parent_id": parent.pk}
+                )
+                self.assertEqual(reply.status_code, 200)
+                posted = reply.json()
+                for payload in (posted, self.client.get(self._detail()).json()):
+                    comments = (
+                        payload["google"]["reviews"][0]["comments"]
+                        if parent.google_review_id
+                        else payload["comments"]
+                    )
+                    thread = next(
+                        (comment for comment in comments if comment["id"] == parent.pk),
+                        None,
+                    )
+                    self.assertIsNotNone(thread)
+                    reply_ids = [entry["id"] for entry in thread["replies"]]
+                    self.assertEqual(reply_ids[-1:], [posted["created_comment_id"]])
 
     def test_reply_and_comment_photo(self):
         self.client.force_login(self.user)
