@@ -171,6 +171,34 @@ class CommunityPanelTests(TestCase):
         self.assertEqual(invalid.status_code, 400)
         self.assertEqual(UserRating.objects.get().score, 3)
 
+    def test_rating_updates_preserve_unlinked_top_level_comments(self):
+        self.client.force_login(self.user)
+        subject = CommunitySubject.objects.create(kind=self.kind, key=self.key)
+        UserRating.objects.create(subject=subject, user_id=self.user.id, score=3)
+        older = UserComment.objects.create(
+            subject=subject, user_id=self.user.id, text="Unlinked earlier comment."
+        )
+        url = reverse("community:rate", kwargs={"kind": self.kind, "key": self.key})
+        first = self.client.post(url, {"rating": "4", "text": "First linked review."})
+        review_id = first.json()["created_comment_id"]
+        self.assertNotEqual(review_id, older.pk)
+        later = UserComment.objects.create(
+            subject=subject, user_id=self.user.id, text="Unlinked newer comment."
+        )
+
+        edited = self.client.post(url, {"rating": "5", "text": "Edited linked review."})
+        payload = edited.json()
+        self.assertEqual(payload["created_comment_id"], review_id)
+        (review,) = (comment for comment in payload["comments"] if comment["rating"])
+        self.assertEqual((review["id"], review["rating"]), (review_id, 5))
+        self.assertEqual(review["text"], "Edited linked review.")
+        self.assertEqual(UserRating.objects.get().review_comment_id, review_id)
+        older.refresh_from_db()
+        later.refresh_from_db()
+        self.assertEqual(older.text, "Unlinked earlier comment.")
+        self.assertEqual(later.text, "Unlinked newer comment.")
+        self.assertEqual(UserComment.objects.count(), 3)
+
     def test_earlier_review_comments_keep_their_thread_without_a_second_rating(self):
         subject = CommunitySubject.objects.create(kind=self.kind, key=self.key)
         early = UserComment.objects.create(

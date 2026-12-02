@@ -185,18 +185,27 @@ def panel_payload(request, subject):
         else:
             top_level.append(comment)
     top_level.reverse()
-    ratings_by_user = dict(
+    ratings = list(
         subject.ratings.filter(
             user_id__in={comment.user_id for comment in top_level}
-        ).values_list("user_id", "score")
+        ).values_list("user_id", "score", "review_comment_id")
     )
+    ratings_by_user = {user_id: score for user_id, score, _ in ratings}
+    linked_reviews = {
+        user_id: comment_id
+        for user_id, _, comment_id in ratings
+        if comment_id is not None
+    }
     comment_payloads = []
     reviewed_users = set()
     for comment in top_level:
         item = _comment_dict(
             comment, labels, photos_by_comment, replies_by_parent, ratings_by_user
         )
-        if comment.user_id in reviewed_users:
+        linked_review = linked_reviews.get(comment.user_id)
+        if (
+            linked_review is not None and linked_review != comment.pk
+        ) or comment.user_id in reviewed_users:
             item["rating"] = None
             item["earlier_review"] = True
         elif item["rating"] is not None:
@@ -266,22 +275,19 @@ def rate(request, kind, key):
     review_comment = None
     with transaction.atomic(using=router.db_for_write(UserRating)):
         # The unique rating row serializes changes to a user's review.
-        UserRating.objects.update_or_create(
+        rating, _ = UserRating.objects.update_or_create(
             subject=subject,
             user_id=request.user.id,
             defaults={"score": score},
         )
         if text:
-            review_comments = subject.comments.filter(
-                user_id=request.user.id,
-                parent__isnull=True,
-                google_review__isnull=True,
-            )
-            review_comment = review_comments.order_by("-created_at", "-pk").first()
+            review_comment = rating.review_comment
             if review_comment is None:
                 review_comment = subject.comments.create(
                     user_id=request.user.id, text=text
                 )
+                rating.review_comment = review_comment
+                rating.save(update_fields=["review_comment"])
             else:
                 review_comment.text = text
                 review_comment.save(update_fields=["text"])

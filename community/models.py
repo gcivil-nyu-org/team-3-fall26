@@ -200,6 +200,13 @@ class UserRating(models.Model):
         validators=[MinValueValidator(1), MaxValueValidator(5)]
     )
     updated_at = models.DateTimeField(auto_now=True)
+    review_comment = models.OneToOneField(
+        "UserComment",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
 
     class Meta:
         constraints = [
