@@ -1,6 +1,7 @@
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
+from django.db import router, transaction
 from django.db.models import Avg, Count
 from django.forms import ImageField
 from django.http import Http404, JsonResponse
@@ -198,6 +199,9 @@ def panel_payload(request, subject):
         "name": subject.name,
         "address": subject.address,
         "authenticated": request.user.is_authenticated,
+        "owned_comment_ids": [
+            comment.pk for comment in comments if comment.user_id == request.user.pk
+        ],
         "login_url": reverse("accounts:login"),
         "user_rating": user_rating,
         "average_rating": round(average, 1) if average is not None else None,
@@ -280,7 +284,7 @@ def _parent_comment(subject, raw_parent_id):
     return parent, None
 
 
-def _comment_for_photo(subject, raw_comment_id):
+def _comment_for_photo(subject, raw_comment_id, user_id):
     if raw_comment_id in (None, ""):
         return None, None
     try:
@@ -290,6 +294,10 @@ def _comment_for_photo(subject, raw_comment_id):
     comment = UserComment.objects.filter(pk=comment_id, subject=subject).first()
     if comment is None:
         return None, JsonResponse({"error": "Comment not found."}, status=400)
+    if comment.user_id != user_id:
+        return None, JsonResponse(
+            {"error": "You can only add photos to your own comments."}, status=403
+        )
     return comment, None
 
 
@@ -373,17 +381,48 @@ def photo(request, kind, key):
             {"error": "Photo must be 8 MB or smaller. Try a smaller image."},
             status=400,
         )
+    linked_comment, error = _comment_for_photo(
+        subject, request.POST.get("comment_id"), request.user.pk
+    )
+    if error is not None:
+        return error
     try:
         cleaned = ImageField().clean(upload)
     except ValidationError:
         return JsonResponse({"error": "Upload an image file."}, status=400)
-    linked_comment, error = _comment_for_photo(subject, request.POST.get("comment_id"))
-    if error is not None:
-        return error
     UserPhoto.objects.create(
         subject=subject,
         comment=linked_comment,
         user_id=request.user.id,
         image=cleaned,
+    )
+    return JsonResponse(panel_payload(request, subject))
+
+
+@login_required
+@require_POST
+def remove_photo(request, kind, key, photo_id):
+    attached = (
+        UserPhoto.objects.select_related("subject", "comment")
+        .filter(
+            pk=photo_id,
+            subject__kind=kind,
+            subject__key=key,
+            comment__user_id=request.user.pk,
+        )
+        .first()
+    )
+    if attached is None or attached.comment.subject_id != attached.subject_id:
+        return JsonResponse({"error": "Comment photo not found."}, status=404)
+
+    subject, image = attached.subject, attached.image
+    attached.delete()
+
+    def delete_unreferenced_image():
+        if image and not UserPhoto.objects.filter(image=image.name).exists():
+            image.delete(save=False)
+
+    transaction.on_commit(
+        delete_unreferenced_image, using=router.db_for_write(UserPhoto), robust=True
     )
     return JsonResponse(panel_payload(request, subject))

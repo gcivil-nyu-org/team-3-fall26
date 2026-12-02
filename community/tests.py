@@ -236,6 +236,60 @@ class CommunityPanelTests(TestCase):
         self.assertIsNone(UserPhoto.objects.get().comment_id)
         self.assertEqual(UserPhoto.objects.count(), 1)
 
+    def test_only_comment_author_can_attach_photos(self):
+        subject = CommunitySubject.objects.create(kind=self.kind, key=self.key)
+        comment = UserComment.objects.create(
+            subject=subject, user_id=self.user.id, text="Owned comment."
+        )
+        args = {"kind": self.kind, "key": self.key}
+        outsider = User.objects.create_user("another-reviewer")
+        self.client.force_login(outsider)
+        self.assertNotIn(
+            comment.pk, self.client.get(self._detail()).json()["owned_comment_ids"]
+        )
+        rejected = self.client.post(
+            reverse("community:photo", kwargs=args),
+            {"photo": _png(), "comment_id": comment.pk},
+        )
+        self.assertEqual(rejected.status_code, 403)
+        self.assertFalse(UserPhoto.objects.exists())
+        self.client.force_login(self.user)
+        self.assertIn(
+            comment.pk, self.client.get(self._detail()).json()["owned_comment_ids"]
+        )
+
+    def test_comment_author_can_remove_an_existing_attachment(self):
+        subject = CommunitySubject.objects.create(kind=self.kind, key=self.key)
+        comment = UserComment.objects.create(
+            subject=subject, user_id=self.user.id, text="Keep this comment."
+        )
+        outsider = User.objects.create_user("another-reviewer")
+        with tempfile.TemporaryDirectory() as media_root, override_settings(
+            MEDIA_ROOT=media_root
+        ):
+            attached = UserPhoto.objects.create(
+                subject=subject, comment=comment, user_id=outsider.id, image=_png()
+            )
+            image_name = attached.image.name
+            storage = attached.image.storage
+            url = reverse(
+                "community:remove_photo",
+                kwargs={"kind": self.kind, "key": self.key, "photo_id": attached.pk},
+            )
+            self.client.force_login(outsider)
+            self.assertEqual(self.client.post(url).status_code, 404)
+            self.assertTrue(storage.exists(image_name))
+            self.client.force_login(self.user)
+            with self.captureOnCommitCallbacks(using="community", execute=True):
+                response = self.client.post(url)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                response.json()["comments"][0]["text"], "Keep this comment."
+            )
+            self.assertEqual(response.json()["comments"][0]["photos"], [])
+            self.assertFalse(UserPhoto.objects.filter(pk=attached.pk).exists())
+            self.assertFalse(storage.exists(image_name))
+
     def test_photo_rejects_oversized_upload(self):
         self.client.force_login(self.user)
         url = reverse("community:photo", kwargs={"kind": self.kind, "key": self.key})

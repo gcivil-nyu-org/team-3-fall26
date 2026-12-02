@@ -426,8 +426,20 @@
     }
     addText(block, "strong", "", comment.author || "User");
     addText(block, "p", "", comment.text || "");
+    const isOwner = payload.owned_comment_ids?.includes(comment.id);
     (comment.photos || []).forEach((photo) => {
-      block.appendChild(renderPhoto(photo));
+      const figure = renderPhoto(photo);
+      if (isOwner) {
+        const remove = addText(figure, "button", "community-reply-toggle", "Remove photo");
+        remove.type = "button";
+        remove.addEventListener("click", async () => {
+          if (!window.confirm("Remove this photo?")) return;
+          remove.disabled = true;
+          await postCommunity(point, `photo/${photo.id}/remove`, new FormData());
+          remove.disabled = false;
+        });
+      }
+      block.appendChild(figure);
     });
 
     (comment.replies || []).forEach((reply) => {
@@ -444,13 +456,11 @@
         parentId: comment.id,
         includePhoto: true,
       });
-      const photoForm = createPhotoForm(point, comment.id);
-      actions.append(
-        createToggle("Reply", replyForm),
-        createToggle("Add photo", photoForm),
-        replyForm,
-        photoForm,
-      );
+      actions.append(createToggle("Reply", replyForm), replyForm);
+      if (isOwner) {
+        const photoForm = createPhotoForm(point, comment.id);
+        actions.append(createToggle("Add photo", photoForm), photoForm);
+      }
       block.appendChild(actions);
     }
     return block;
