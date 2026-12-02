@@ -1,6 +1,7 @@
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
+from django.db import router, transaction
 from django.db.models import Avg, Count
 from django.forms import ImageField
 from django.http import Http404, JsonResponse
@@ -189,6 +190,18 @@ def panel_payload(request, subject):
             user_id__in={comment.user_id for comment in top_level}
         ).values_list("user_id", "score")
     )
+    comment_payloads = []
+    reviewed_users = set()
+    for comment in top_level:
+        item = _comment_dict(
+            comment, labels, photos_by_comment, replies_by_parent, ratings_by_user
+        )
+        if comment.user_id in reviewed_users:
+            item["rating"] = None
+            item["earlier_review"] = True
+        elif item["rating"] is not None:
+            reviewed_users.add(comment.user_id)
+        comment_payloads.append(item)
     for review_comments in comments_by_review.values():
         review_comments.reverse()
     average = stats["average"]
@@ -202,16 +215,7 @@ def panel_payload(request, subject):
         "user_rating": user_rating,
         "average_rating": round(average, 1) if average is not None else None,
         "rating_count": stats["count"],
-        "comments": [
-            _comment_dict(
-                comment,
-                labels,
-                photos_by_comment,
-                replies_by_parent,
-                ratings_by_user=ratings_by_user,
-            )
-            for comment in top_level
-        ],
+        "comments": comment_payloads,
         "photos": [
             item
             for item in (_photo_dict(photo, labels) for photo in pin_photos)
@@ -254,12 +258,38 @@ def rate(request, kind, key):
         score = None
     if score not in range(1, 6):
         return JsonResponse({"error": "Rating must be from 1 to 5."}, status=400)
-    UserRating.objects.update_or_create(
-        subject=subject,
-        user_id=request.user.id,
-        defaults={"score": score},
-    )
-    return JsonResponse(panel_payload(request, subject))
+    text = (request.POST.get("text") or "").strip()
+    if len(text) > COMMENT_MAX_LENGTH:
+        return JsonResponse(
+            {"error": "Comment must be 2000 characters or fewer."}, status=400
+        )
+    review_comment = None
+    with transaction.atomic(using=router.db_for_write(UserRating)):
+        # The unique rating row serializes changes to a user's review.
+        UserRating.objects.update_or_create(
+            subject=subject,
+            user_id=request.user.id,
+            defaults={"score": score},
+        )
+        if text:
+            review_comments = subject.comments.filter(
+                user_id=request.user.id,
+                parent__isnull=True,
+                google_review__isnull=True,
+            )
+            review_comment = review_comments.order_by("-created_at", "-pk").first()
+            if review_comment is None:
+                review_comment = subject.comments.create(
+                    user_id=request.user.id, text=text
+                )
+            else:
+                review_comment.text = text
+                review_comment.save(update_fields=["text"])
+
+    payload = panel_payload(request, subject)
+    if review_comment is not None:
+        payload["created_comment_id"] = review_comment.pk
+    return JsonResponse(payload)
 
 
 def _parent_comment(subject, raw_parent_id):

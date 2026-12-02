@@ -134,6 +134,64 @@ class CommunityPanelTests(TestCase):
         self.assertEqual(empty.status_code, 400)
         self.assertEqual(UserComment.objects.count(), 1)
 
+    def test_review_update_preserves_comment_and_rating_identity(self):
+        self.client.force_login(self.user)
+        args = {"kind": self.kind, "key": self.key}
+        rate_url = reverse("community:rate", kwargs=args)
+        comment_url = reverse("community:comment", kwargs=args)
+        first = self.client.post(rate_url, {"rating": "4", "text": "First review."})
+        self.assertEqual(first.status_code, 200)
+        original = UserComment.objects.get()
+        self.client.post(
+            comment_url, {"parent_id": original.id, "text": "Existing reply."}
+        )
+        UserPhoto.objects.create(
+            subject=original.subject,
+            comment=original,
+            user_id=self.user.id,
+            image="community/existing.jpg",
+        )
+
+        second = self.client.post(rate_url, {"rating": "5", "text": "Updated review."})
+        self.assertEqual(second.status_code, 200)
+        payload = second.json()
+        self.assertEqual(payload["created_comment_id"], original.id)
+        self.assertEqual((payload["average_rating"], payload["rating_count"]), (5.0, 1))
+        (review,) = payload["comments"]
+        self.assertEqual(
+            (review["id"], review["text"]), (original.id, "Updated review.")
+        )
+        self.assertEqual(review["replies"][0]["text"], "Existing reply.")
+        self.assertEqual(len(review["photos"]), 1)
+        self.assertEqual(UserComment.objects.filter(parent__isnull=True).count(), 1)
+
+        rating_only = self.client.post(rate_url, {"rating": "3"})
+        self.assertEqual(rating_only.json()["comments"][0]["text"], "Updated review.")
+        invalid = self.client.post(rate_url, {"rating": "4", "text": "x" * 2001})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(UserRating.objects.get().score, 3)
+
+    def test_earlier_review_comments_keep_their_thread_without_a_second_rating(self):
+        subject = CommunitySubject.objects.create(kind=self.kind, key=self.key)
+        early = UserComment.objects.create(
+            subject=subject, user_id=self.user.id, text="Earlier review."
+        )
+        UserComment.objects.create(
+            subject=subject, parent=early, user_id=self.user.id, text="Earlier reply."
+        )
+        latest = UserComment.objects.create(
+            subject=subject, user_id=self.user.id, text="Current review."
+        )
+        UserRating.objects.create(subject=subject, user_id=self.user.id, score=5)
+
+        payload = self.client.get(self._detail()).json()
+        current, previous = payload["comments"]
+        self.assertEqual((current["id"], current["rating"]), (latest.id, 5))
+        self.assertEqual(previous["id"], early.id)
+        self.assertIsNone(previous["rating"])
+        self.assertTrue(previous["earlier_review"])
+        self.assertEqual(previous["replies"][0]["text"], "Earlier reply.")
+
     def test_comment_carries_author_rating(self):
         """Healthy Eats review rows show the author's stars (Testing Party #200)."""
         self.client.force_login(self.user)

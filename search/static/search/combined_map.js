@@ -258,11 +258,12 @@
       const strong = block.querySelector(":scope > strong");
       if (strong) strong.remove();
       const firstP = block.querySelector(":scope > p");
-      const appMeta = `${comment.rating ? `<span class="rv-stars">${stars(comment.rating)}</span> · ` : ""}Healthy Eats review`;
+      const source = comment.earlier_review ? "Earlier comment" : "Healthy Eats review";
+      const appMeta = `${comment.rating ? `<span class="rv-stars">${stars(comment.rating)}</span> · ` : ""}${source}`;
       block.prepend(rvHead(comment.author || "User", appMeta, "app"));
       if (firstP) firstP.after(clamp(firstP));
       block.classList.add("rv-card");
-      block.dataset.src = "app";
+      block.dataset.src = comment.earlier_review ? "discussion" : "app";
       if ((comment.photos || []).length) block.dataset.photo = "1";
       list.appendChild(block);
     });
@@ -748,25 +749,14 @@
     try {
       const ratingData = new FormData();
       ratingData.set("rating", ratingInput.value);
+      if (text) ratingData.set("text", text);
       let payload = await postCommunity(point, "rating", ratingData, { deferRender: true });
       if (!payload) return;
-
-      let createdCommentId = null;
-      if (text) {
-        const commentData = new FormData();
-        commentData.set("text", text);
-        const next = await postCommunity(point, "comment", commentData, {
-          deferRender: true,
-        });
-        if (!next) return;
-        payload = next;
-        createdCommentId = payload.created_comment_id || null;
-      }
 
       if (photo) {
         const photoData = new FormData();
         photoData.set("photo", photo);
-        if (createdCommentId) photoData.set("comment_id", String(createdCommentId));
+        if (payload.created_comment_id) photoData.set("comment_id", String(payload.created_comment_id));
         const next = await postCommunity(point, "photo", photoData, {
           deferRender: true,
         });
