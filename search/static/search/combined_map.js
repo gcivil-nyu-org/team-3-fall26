@@ -251,6 +251,7 @@
       if (firstP) firstP.after(clamp(firstP));
       block.classList.add("rv-card");
       block.dataset.src = "google";
+      if (review.comments?.length) block.dataset.communityComments = "1";
       list.appendChild(block);
     });
     (payload.comments || []).forEach((comment) => {
@@ -266,12 +267,8 @@
       if ((comment.photos || []).length) block.dataset.photo = "1";
       list.appendChild(block);
     });
-    if (!list.children.length) {
-      const empty = document.createElement("p");
-      empty.className = "rv-empty";
-      empty.textContent = "No reviews yet. Be the first to write one.";
-      list.appendChild(empty);
-    }
+    const empty = addText(list, "p", "rv-empty", "");
+    empty.setAttribute("role", "status");
     panel.appendChild(list);
 
     if ((payload.photos || []).length) {
@@ -282,6 +279,12 @@
     }
 
     const PAGE = 4;
+    const emptyMessages = {
+      all: "No reviews yet. Be the first to write one.",
+      google: "No Google reviews yet.",
+      app: "No Healthy Eats reviews or comments yet.",
+      photo: "No reviews or comments with photos.",
+    };
     const moreBtn = document.createElement("button");
     moreBtn.type = "button";
     moreBtn.className = "rv-showmore";
@@ -291,12 +294,18 @@
     const apply = () => {
       let shown = 0, hiddenByPage = 0;
       list.querySelectorAll(".rv-card").forEach((card) => {
-        const ok = filter === "all" || (filter === "photo" ? card.dataset.photo === "1" : card.dataset.src === filter);
+        let ok = filter === "all" || card.dataset.src === filter;
+        if (filter === "app" && card.dataset.communityComments === "1") ok = true;
+        if (filter === "photo") {
+          ok = card.dataset.photo === "1" || Boolean(card.querySelector(".community-photo img"));
+        }
         const fits = ok && (expanded || shown < PAGE);
         card.hidden = !fits;
         if (ok) { if (fits) shown++; else hiddenByPage++; }
       });
       moreBtn.hidden = hiddenByPage === 0;
+      empty.hidden = shown !== 0;
+      empty.textContent = empty.hidden ? "" : emptyMessages[filter];
     };
     pills.addEventListener("click", (e) => {
       const b = e.target.closest(".rv-pill");
